@@ -1,0 +1,16 @@
+[Unit]
+Description=Quantiva FastAPI App Staging
+After=network.target
+
+[Service]
+Type=simple
+User=ubuntu
+WorkingDirectory=/home/ubuntu/quantiva
+Environment=ENV_FILE=.env.staging
+Environment=PORT=8002
+ExecStart=/home/ubuntu/quantiva/scripts/run_staging.sh
+Restart=always
+RestartSec=5
+
+[Install]
+WantedBy=multi-user.target

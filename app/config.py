@@ -31,11 +31,25 @@ class Settings(BaseSettings):
     DSIGNDOORS_WATI_ENDPOINT: Optional[str] = None
     TIMBE_WATI_TOKEN: Optional[str] = None
     TIMBE_WATI_ENDPOINT: Optional[str] = None
+
+    # ==================== Interakt WhatsApp Settings ====================
+    INTERAKT_ENABLED: bool = False
+    INTERAKT_DRY_RUN: bool = True
+    INTERAKT_API_KEY: Optional[str] = None
+    INTERAKT_BASE_URL: str = "https://api.interakt.ai"
+    INTERAKT_WEBHOOK_SECRET: Optional[str] = None
+    INTERAKT_BIOMAN_TEST_ACCOUNT: bool = False
+    INTERAKT_BIOMAN_TEST_PHONE: Optional[str] = None
     
     # ==================== ERPNext Settings ====================
     ERPNEXT_URL: str
     ERPNEXT_API_KEY: str
     ERPNEXT_API_SECRET: str
+    ERPNEXT_DEFAULT_SALES_PERSON: Optional[str] = None
+    ERPNEXT_BIOMAN_SALES_PERSON: Optional[str] = "tarunkumar.sales@homegeniegroup.com"
+    ERPNEXT_ROCOTILE_SALES_PERSON: Optional[str] = "thirumalareddy.sales@homegeniegroup.com"
+    ERPNEXT_DSIGNDOORS_SALES_PERSON: Optional[str] = "suganya.cre@homegeniegroup.com"
+    ERPNEXT_TIMBE_SALES_PERSON: Optional[str] = "preamkumar.estimation@homegeniegroup.com"
     
     # ==================== Claude API Settings ====================
     CLAUDE_API_KEY: Optional[str] = None
@@ -54,6 +68,7 @@ class Settings(BaseSettings):
     LLM_MAX_TOKENS: int = 100
     LLM_TOP_P: float = 0.9
     LLM_TOP_K: int = 40
+    MAX_MESSAGE_AGE_SECONDS: int = 300
     
     # ==================== API Settings ====================
     API_RATE_LIMIT: str = "100/hour"

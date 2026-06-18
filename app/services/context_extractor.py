@@ -59,15 +59,45 @@ class ConversationContextExtractor:
         return context
     
     def _extract_name(self, messages: List[str], combined_text: str) -> str:
-        """Extract customer name from first meaningful message"""
+        """Extract customer name only from an explicit name answer."""
+        skip = {
+            'hi', 'hello', 'hey', 'yes', 'no', 'ok', 'okay', 'thanks', 'thank you',
+            'price', 'rate', 'quote', 'apartment', 'flat', 'villa', 'house',
+            'hospital', 'factory', 'hotel', 'school', 'college', 'commercial',
+            'toilet', 'shower', 'kitchen', 'laundry', 'all water', 'combined',
+            'available', 'not available', 'immediate', 'urgent', 'today', 'tomorrow',
+            'this week', 'next week', 'this month', 'next month',
+        }
+        requirement_pattern = re.compile(
+            r"\b(apartment|flat|villa|house|hospital|factory|hotel|school|college|"
+            r"commercial|stp|septic|biostp|bio stp|water|wastewater|toilet|"
+            r"shower|kitchen|laundry|combined|crane|space|sqft|sq ft|price|quote|"
+            r"urgent|immediate|today|tomorrow|week|month)\b",
+            re.IGNORECASE,
+        )
+
+        answer = self._latest_customer_answer_after_bot_question(messages, ['name', 'may i know your name'])
+        if answer:
+            answer = answer.strip()
+            lowered = answer.lower()
+            if lowered not in skip and not requirement_pattern.search(answer) and not re.search(r'\d', answer):
+                if 1 <= len(answer.split()) <= 4:
+                    return answer.title()
+
         for msg in messages:
-            if msg.startswith("Customer:"):
-                text = msg.replace("Customer:", "").strip()
-                # Skip common non-name responses
-                if text.lower() not in ['hi', 'hello', 'hey', 'yes', 'no', 'ok', 'okay', 'thanks', 'thank you']:
-                    # First meaningful message is usually the name (1-3 words)
-                    if 1 <= len(text.split()) <= 3:
-                        return text
+            if not msg.startswith("Customer:"):
+                continue
+            text = msg.replace("Customer:", "", 1).strip()
+            explicit_match = re.search(
+                r"\b(?:my name is|i am|i'm|this is)\s+([a-z][a-z .'-]{1,40})",
+                text,
+                re.IGNORECASE,
+            )
+            if explicit_match:
+                name = explicit_match.group(1).strip(" .'-")
+                if name and name.lower() not in skip and not requirement_pattern.search(name):
+                    return name.title()
+
         return None
     
     def _extract_location(self, combined_text: str) -> str:
@@ -343,8 +373,8 @@ class RocotileConversationContextExtractor:
             'location': self._extract_location(combined_text),
             'site_type': self._extract_site_type(combined_text),
             'roof_area': self._extract_roof_area(messages, combined_text),
-            'main_issue': self._extract_main_issue(combined_text),
-            'roof_condition': self._extract_roof_condition(combined_text),
+            'main_issue': self._extract_main_issue(messages, combined_text),
+            'roof_condition': self._extract_roof_condition(messages, combined_text),
             'timeline': self._extract_timeline(combined_text),
         }
 
@@ -368,6 +398,19 @@ class RocotileConversationContextExtractor:
         return None
 
     def _extract_location(self, combined_text: str) -> str:
+        city_aliases = {
+            'kovai': 'Coimbatore',
+            'cbe': 'Coimbatore',
+            'cochin': 'Kochi',
+            'trivandrum': 'Thiruvananthapuram',
+            'mysore': 'Mysuru',
+            'trichy': 'Tiruchirappalli',
+            'vizag': 'Visakhapatnam',
+        }
+        for alias, city_name in city_aliases.items():
+            if re.search(rf'\b{re.escape(alias)}\b', combined_text):
+                return city_name
+
         cities = ['bangalore', 'bengaluru', 'delhi', 'mumbai', 'hyderabad', 'pune',
                   'chennai', 'kochi', 'cochin', 'thiruvananthapuram', 'trivandrum',
                   'coimbatore', 'madurai', 'salem', 'vijayawada', 'vizag', 'visakhapatnam',
@@ -410,9 +453,17 @@ class RocotileConversationContextExtractor:
                 return f"{number.group(0)} sqft"
         return None
 
-    def _extract_main_issue(self, combined_text: str) -> str:
-        if any(keyword in combined_text for keyword in ['new construction', 'new slab', 'new building']):
+    def _extract_main_issue(self, messages: List[str], combined_text: str) -> str:
+        answer = self._latest_customer_answer_after_bot_question(
+            messages,
+            ['main issue', 'is your main issue']
+        )
+        issue_text = f"{answer or ''} {combined_text}".strip()
+
+        if any(keyword in issue_text for keyword in ['new construction', 'new slab', 'new building']):
             return 'New construction'
+        if answer and re.search(r"\b(both|heat and leakage|leakage and heat)\b", answer):
+            return 'Heat + Leakage / waterproofing concern'
 
         issue_patterns = [
             ('Room heat / hot terrace', r"\b(heat|hot|temperature|summer|cooling|cool)\b"),
@@ -423,19 +474,24 @@ class RocotileConversationContextExtractor:
             ('Fungus / stain maintenance', r"\b(fungus|stain|moss|algae)\b"),
         ]
         for label, pattern in issue_patterns:
-            if re.search(pattern, combined_text):
+            if re.search(pattern, issue_text):
                 return label
         return None
 
-    def _extract_roof_condition(self, combined_text: str) -> str:
+    def _extract_roof_condition(self, messages: List[str], combined_text: str) -> str:
+        answer = self._latest_customer_answer_after_bot_question(
+            messages,
+            ['roof condition', 'current roof', 'bare concrete', 'existing tiles', 'clay tiles', 'waterproofing layer']
+        )
+        condition_text = f"{answer or ''} {combined_text}".strip()
         conditions = {
-            'Bare concrete slab': ['bare concrete', 'concrete slab', 'plain slab', 'new slab'],
+            'Bare concrete slab': ['bare concrete', 'concrete slab', 'plain slab', 'new slab', 'concrete'],
             'Existing tiles': ['existing tile', 'old tile', 'tiles already', 'clay tile'],
             'Waterproofing layer': ['waterproofing', 'water proofing', 'membrane'],
             'Damaged/leaking roof': ['leak', 'leakage', 'seepage', 'crack'],
         }
         for label, keywords in conditions.items():
-            if any(keyword in combined_text for keyword in keywords):
+            if any(keyword in condition_text for keyword in keywords):
                 return label
         return None
 

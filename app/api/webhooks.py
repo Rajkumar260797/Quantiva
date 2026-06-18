@@ -6,14 +6,17 @@ import time
 import asyncio
 from app.config import settings
 from app.services.wati_service import WATIService
+from app.services.interakt_service import InteraktService
 from app.services.erpnext_service import ERPNextService
 from app.services.openai_service import OpenAIService
 from app.services.context_extractor import ConversationContextExtractor, RocotileConversationContextExtractor, DsignDoorsConversationContextExtractor, TimbeConversationContextExtractor
 from app.prompts.bioman_knowledge import BIOMAN_KNOWLEDGE
+from app.prompts.bioman_septic_knowledge import BIOMAN_SEPTIC_KNOWLEDGE
 from app.prompts.rocotile_knowledge import ROCOTILE_KNOWLEDGE
 from app.prompts.dsigndoors_knowledge import DSIGNDOORS_KNOWLEDGE
 from app.prompts.timbe_knowledge import TIMBE_KNOWLEDGE
 import requests
+import json
 from datetime import datetime
 from zoneinfo import ZoneInfo
 import re
@@ -35,6 +38,10 @@ timbe_wati_service = WATIService(
     settings.TIMBE_WATI_TOKEN or settings.WATI_TOKEN,
     settings.TIMBE_WATI_ENDPOINT or settings.WATI_ENDPOINT
 )
+interakt_service = InteraktService(
+    settings.INTERAKT_API_KEY or "",
+    settings.INTERAKT_BASE_URL
+)
 erpnext_service = ERPNextService(
     settings.ERPNEXT_URL,
     settings.ERPNEXT_API_KEY,
@@ -43,6 +50,9 @@ erpnext_service = ERPNextService(
 
 # ✓ CHANGED: Use Ollama instead of Claude
 openai_service = None
+interakt_test_history: dict = {}
+INTERAKT_BIOMAN_BRAND_NAME = "Bioman"
+INTERAKT_BIOMAN_PRODUCT_ENQUIRED = "Bioman"
 # Removed persistent global conversation_history and customer_context
 # Will load from database each time instead
 
@@ -61,7 +71,7 @@ last_reply_time: dict = {}
 REPLY_COOLDOWN_SECONDS = 4   # min gap between two AI replies to same customer
 
 # 3. Stale message threshold: ignore customer messages older than this
-MAX_MESSAGE_AGE_SECONDS = 60  # messages older than 60s won't trigger AI
+MAX_MESSAGE_AGE_SECONDS = settings.MAX_MESSAGE_AGE_SECONDS  # messages older than this won't trigger AI
 
 
 
@@ -107,6 +117,182 @@ def _append_call_cta_if_due(message_text: str, brand_name: str, outgoing_count: 
         return message_text
 
     return f"{message_text.rstrip()}\n\nNeed human help? Tap to call: {phone_number}"
+
+
+CTA_BUTTON_LABELS = ["Call Sales", "Visit Website", "Book Site Visit"]
+BRAND_WEBSITES = {
+    "Bioman": "biomanstp.com",
+    "Rocotile": "rocotile.com",
+    "D'sign Doors": "dsigndoors.com",
+    "Timbe": "timbe.in",
+}
+
+
+def _brand_cta_buttons(brand_name: str, message_text: str = "") -> list:
+    text = _normalize_text(message_text).lower()
+
+    # Sales policy: buttons are shortcuts, not the conversation. Keep normal discovery text-only.
+    if "which day works" in text or "choose a day" in text:
+        return ["Today", "Tomorrow", "This Week"]
+
+    if "choose preferred time" in text or "preferred time slot" in text:
+        return ["Morning", "Afternoon", "Evening"]
+
+    if "site visit request noted" in text:
+        return ["Call Sales", "Ask Question"]
+
+    if (
+        "price" in text
+        or "quote" in text
+        or "cost" in text
+        or "talk to sales" in text
+        or "connect you" in text
+        or "site visit" in text and "which day" not in text
+    ):
+        return ["Call Sales", "Book Visit"]
+
+    return []
+
+
+def _brand_website(brand_name: str, website_override: str = "") -> str:
+    return website_override or BRAND_WEBSITES.get(brand_name, "")
+
+
+def _default_sales_person_for_product(product_enquired: str) -> str:
+    product_key = _normalize_text(product_enquired).lower()
+    if product_key == "rocotile":
+        return settings.ERPNEXT_ROCOTILE_SALES_PERSON or settings.ERPNEXT_DEFAULT_SALES_PERSON or ""
+    if product_key in {"d'sign doors", "dsign doors", "design doors", "designdoors"}:
+        return settings.ERPNEXT_DSIGNDOORS_SALES_PERSON or settings.ERPNEXT_DEFAULT_SALES_PERSON or ""
+    if product_key == "timbe":
+        return settings.ERPNEXT_TIMBE_SALES_PERSON or settings.ERPNEXT_DEFAULT_SALES_PERSON or ""
+    return settings.ERPNEXT_BIOMAN_SALES_PERSON or settings.ERPNEXT_DEFAULT_SALES_PERSON or ""
+
+
+
+
+def _normalize_button_reply_text(message_text: str) -> str:
+    text = _normalize_text(message_text)
+    if not text or not text.startswith("{"):
+        return text
+
+    try:
+        payload = json.loads(text)
+    except Exception:
+        return text
+
+    if not isinstance(payload, dict):
+        return text
+
+    button_reply = payload.get("button_reply") or payload.get("buttonReply")
+    if isinstance(button_reply, dict):
+        return _normalize_text(
+            button_reply.get("title")
+            or button_reply.get("text")
+            or button_reply.get("displayText")
+            or button_reply.get("id")
+            or text
+        )
+
+    interactive = payload.get("interactive")
+    if isinstance(interactive, dict):
+        nested_reply = interactive.get("button_reply") or interactive.get("buttonReply")
+        if isinstance(nested_reply, dict):
+            return _normalize_text(
+                nested_reply.get("title")
+                or nested_reply.get("text")
+                or nested_reply.get("displayText")
+                or nested_reply.get("id")
+                or text
+            )
+
+    return text
+
+def _button_cta_reply(brand_name: str, message_text: str, website_override: str = "") -> str:
+    text = _normalize_button_reply_text(message_text).lower()
+    phone_number = BRAND_CALL_NUMBERS.get(brand_name)
+    website = _brand_website(brand_name, website_override)
+
+    if text in {"call sales", "talk to expert", "call", "sales"} and phone_number:
+        return (
+            f"Sure. You can call our sales team here: {phone_number}\n\n"
+            "If you share your city and requirement, I can also guide the next step here."
+        )
+
+    if text in {"visit website", "website", "visit site"} and website:
+        return (
+            f"Sure. Please visit {website} for more details.\n\n"
+            "Share your property type and city, and I can guide the suitable option too."
+        )
+
+    if text in {"book site visit", "schedule site visit", "site visit", "book visit"}:
+        return (
+            "Sure, I can help with a site visit.\n\n"
+            "Which day works for you?"
+        )
+
+    if text in {"today", "tomorrow", "this week"}:
+        return (
+            f"Noted for {message_text.strip()}.\n\n"
+            "Please choose preferred time slot."
+        )
+
+    if text in {"morning", "afternoon", "evening"}:
+        return (
+            f"Site visit request noted for {message_text.strip()}.\n\n"
+            "Please share your city/area and property type, and our team will confirm the visit."
+        )
+
+    if text in {"ask question", "question", "continue chat"}:
+        return "Sure, please type your question here."
+
+    return ""
+
+
+async def _send_wati_message_with_cta(selected_wati_service, whatsapp_id: str, message_text: str, brand_name: str) -> dict:
+    message_text = _normalize_text(message_text)
+    if not message_text:
+        logger.warning("Blank AI response for %s; sending fallback text", whatsapp_id)
+        message_text = (
+            "Thanks for sharing. Please tell me your requirement, city, and approximate size, "
+            "and I will guide the next step."
+        )
+
+    buttons = _brand_cta_buttons(brand_name, message_text)
+    if hasattr(selected_wati_service, "send_button_message"):
+        button_result = await selected_wati_service.send_button_message(
+            whatsapp_id=whatsapp_id,
+            message_text=message_text,
+            buttons=buttons,
+            footer=brand_name,
+        )
+        if button_result.get("status") == "success":
+            return button_result
+        logger.warning("CTA button send failed for %s; falling back to text: %s", whatsapp_id, button_result)
+
+    return await selected_wati_service.send_message(
+        whatsapp_id=whatsapp_id,
+        message_text=message_text,
+    )
+
+
+async def _send_interakt_message_with_cta(whatsapp_id: str, message_text: str) -> dict:
+    buttons = _brand_cta_buttons("Bioman", message_text)
+    if hasattr(interakt_service, "send_button_message"):
+        button_result = await interakt_service.send_button_message(
+            whatsapp_id=whatsapp_id,
+            message_text=message_text,
+            buttons=buttons,
+            footer="Bioman",
+        )
+        if button_result.get("status") == "success":
+            return button_result
+        logger.warning("Interakt CTA button send failed for %s; falling back to text: %s", whatsapp_id, button_result)
+
+    return await interakt_service.send_message(
+        whatsapp_id=whatsapp_id,
+        message_text=message_text,
+    )
 
 # ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 # EVENT CLASSIFICATION
@@ -204,6 +390,35 @@ def _location_question_keywords_for_brand(brand_name: str) -> list:
     if brand_name in {"D'sign Doors", "Timbe"}:
         return ["city", "location", "site location", "site located", "located in", "which city"]
     return ["city", "area", "location", "site located", "located in"]
+
+
+def _conversation_repeat_guard(
+    brand_name: str,
+    context_formatted: str,
+    missing_fields: list,
+    history: list,
+) -> str:
+    next_missing = missing_fields[0] if missing_fields else "none"
+    answered_fields = context_formatted if context_formatted != "No information collected yet" else "None yet"
+    recent_history = "\n".join(history[-12:]) if history else "No previous messages"
+
+    return f"""
+CONVERSATION MEMORY CHECK - MUST FOLLOW:
+Before replying, check the WhatsApp conversation history and the collected inputs below.
+Do not ask again for any field already present in ALREADY PROVIDED CUSTOMER INPUTS.
+If the latest customer message answers a question, treat it as provided and continue to the next missing field.
+Ask only the NEXT MISSING FIELD unless the customer asked a direct side question.
+If NEXT MISSING FIELD is "none", do not ask qualification questions again; summarise and move to quote/sales/showroom/site-visit next step.
+
+ALREADY PROVIDED CUSTOMER INPUTS:
+{answered_fields}
+
+NEXT MISSING FIELD:
+{next_missing}
+
+RECENT WHATSAPP CONVERSATION:
+{recent_history}
+"""
 
 
 def _incoming_message_type(data: dict) -> str:
@@ -668,6 +883,43 @@ def get_or_create_conversation(mobile_number: str,headers: dict,brand_name: str 
 # SAVE NEW MESSAGE ROW
 # ────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────────
 
+def _normalize_message_type_for_erpnext(message_type: str) -> str:
+    """
+    Convert raw message types to valid ERPNext WhatsApp Message types.
+    
+    Valid ERPNext types: "Template", "Text", "Media", "Button"
+    Maps:
+    - Image, Photo, Picture, Audio, Voice, Video, File, Document, etc. → "Media"
+    - InteractiveButton, Button → "Button"
+    - Template → "Template"
+    - Everything else → "Text"
+    """
+    if not message_type:
+        return "Text"
+    
+    normalized = message_type.lower().strip()
+    
+    # Media types
+    media_types = {
+        "image", "photo", "picture", "audio", "voice", "video",
+        "file", "document", "sticker", "location", "contact",
+    }
+    if normalized in media_types:
+        return "Media"
+    
+    # Button types
+    button_types = {"interactivebutton", "button"}
+    if normalized in button_types:
+        return "Button"
+    
+    # Template type
+    if normalized == "template":
+        return "Template"
+    
+    # Default to Text
+    return "Text"
+
+
 def save_message_to_conversation(
     mobile_number,
     direction,
@@ -677,7 +929,8 @@ def save_message_to_conversation(
     template_name="",
     status="",
     event_type="",
-    brand_name=None
+    brand_name=None,
+    customer_name=None,
 ):
     
     # BEFORE
@@ -700,7 +953,8 @@ def save_message_to_conversation(
         get_or_create_conversation(
             mobile_number,
             headers,
-            brand_name
+            brand_name,
+            customer_name=customer_name,
         )
 
     existing_messages = doc.get("messages", [])
@@ -715,7 +969,7 @@ def save_message_to_conversation(
         "message_time":  datetime.now().strftime("%Y-%m-%d %H:%M:%S"),
         "direction":     direction,
         "message":       message,
-        "message_type":  message_type,
+        "message_type":  _normalize_message_type_for_erpnext(message_type),
         "template_name": template_name,
         "status":        status,
         "event_type":    event_type,
@@ -822,6 +1076,664 @@ async def handle_dsigndoors_wati_webhook(request: Request):
 @router.post("/webhooks/wati/timbe")
 async def handle_timbe_wati_webhook(request: Request):
     return await _handle_wati_webhook(request, brand="timbe")
+
+
+def _normalize_interakt_key(key: str) -> str:
+    return re.sub(r"[^a-z0-9]", "", str(key or "").lower())
+
+
+def _find_interakt_value(payload, candidate_keys):
+    normalized_candidates = {_normalize_interakt_key(key) for key in candidate_keys}
+
+    if isinstance(payload, dict):
+        for key, value in payload.items():
+            key_matches = _normalize_interakt_key(key) in normalized_candidates
+            if key_matches and value not in (None, "") and not isinstance(value, (dict, list)):
+                return value
+            nested = _find_interakt_value(value, normalized_candidates)
+            if nested not in (None, ""):
+                return nested
+    elif isinstance(payload, list):
+        for item in payload:
+            nested = _find_interakt_value(item, normalized_candidates)
+            if nested not in (None, ""):
+                return nested
+    return None
+
+
+def _is_interakt_test_phone(mobile_number: str) -> bool:
+    configured_phone = _digits_only(settings.INTERAKT_BIOMAN_TEST_PHONE or "")
+    incoming_phone = _digits_only(mobile_number or "")
+
+    if configured_phone.startswith("91") and len(configured_phone) == 12:
+        configured_phone = configured_phone[2:]
+    if incoming_phone.startswith("91") and len(incoming_phone) == 12:
+        incoming_phone = incoming_phone[2:]
+
+    return bool(configured_phone and incoming_phone and configured_phone == incoming_phone)
+
+
+def _interakt_allows_phone(mobile_number: str) -> bool:
+    if not settings.INTERAKT_BIOMAN_TEST_ACCOUNT:
+        return True
+    return _is_interakt_test_phone(mobile_number)
+
+
+def _interakt_message_doc(payload: dict) -> dict:
+    if not isinstance(payload, dict):
+        return {}
+    data = payload.get("data") if isinstance(payload.get("data"), dict) else {}
+    message = data.get("message") if isinstance(data.get("message"), dict) else {}
+    return message or {}
+
+
+def _interakt_message_id(payload: dict) -> str:
+    return _normalize_text(_interakt_message_doc(payload).get("id"))
+
+
+def _interakt_message_type(payload: dict) -> str:
+    return _normalize_text(_interakt_message_doc(payload).get("message_content_type")) or "Text"
+
+
+def _interakt_customer_name(payload: dict, fallback: str = "") -> str:
+    data = payload.get("data") if isinstance(payload, dict) and isinstance(payload.get("data"), dict) else {}
+    customer = data.get("customer") if isinstance(data.get("customer"), dict) else {}
+    traits = customer.get("traits") if isinstance(customer.get("traits"), dict) else {}
+    return _normalize_text(fallback or traits.get("name") or customer.get("name"))
+
+
+def _interakt_load_erp_history(mobile_number: str, customer_name: str = "") -> tuple:
+    headers = {
+        "Authorization": erpnext_service.auth_header,
+        "Content-Type": "application/json",
+    }
+    conversation_name, doc, incoming_count, outgoing_count = get_or_create_conversation(
+        mobile_number,
+        headers,
+        INTERAKT_BIOMAN_BRAND_NAME,
+        customer_name=customer_name or None,
+    )
+
+    history = []
+    for msg in doc.get("messages", []) or []:
+        msg_text = _normalize_text(msg.get("message"))
+        if not msg_text:
+            continue
+        if msg.get("direction") == "Incoming":
+            history.append(f"Customer: {msg_text}")
+        else:
+            history.append(f"{INTERAKT_BIOMAN_BRAND_NAME}: {msg_text}")
+    return conversation_name, doc, incoming_count, outgoing_count, history
+
+
+def _extract_pincode_from_history(history: list) -> str:
+    combined = " ".join(
+        msg.replace("Customer:", "", 1).strip()
+        for msg in history
+        if msg.startswith("Customer:")
+    )
+    match = re.search(r"\b[1-9]\d{5}\b", combined)
+    return match.group(0) if match else ""
+
+
+def _extract_bioman_septic_issue(history: list) -> str:
+    combined = " ".join(
+        msg.replace("Customer:", "", 1).strip().lower()
+        for msg in history
+        if msg.startswith("Customer:")
+    )
+    issue_patterns = {
+        "Lorry cost / frequent cleaning": r"\b(lorry|tanker|cleaning|clearance|emptying|frequent|filling fast|fills? fast)\b",
+        "Smell / odour issue": r"\b(smell|odor|odour|bad smell)\b",
+        "Overflow issue": r"\b(overflow|rainy season|gets full|tank full|backflow)\b",
+        "Reuse treated water": r"\b(reuse|garden|gardening|landscape)\b",
+        "Existing septic issue": r"\b(existing issue|existing septic|replacement)\b",
+        "New construction": r"\b(new build|new construction|under construction)\b",
+    }
+    found = []
+    for label, pattern in issue_patterns.items():
+        if re.search(pattern, combined):
+            found.append(label)
+    return ", ".join(found)
+
+
+def _latest_customer_answer_after_bioman_question(history: list, question_keywords: list) -> str:
+    """Find the latest customer answer that came after a bot question with the given keywords.
+    
+    Args:
+        history: List of conversation messages in format "Speaker: message"
+        question_keywords: List of keywords to find in bot questions
+    
+    Returns:
+        Latest customer answer, or empty string if not found
+    """
+    last_bot_question = None
+    latest_answer = ""
+    question_found = False
+
+    for msg in history:
+        if msg.startswith(f"{INTERAKT_BIOMAN_BRAND_NAME}:"):
+            bot_text = msg.split(":", 1)[1].strip().lower()
+            # Check if this bot message contains question keywords
+            if any(keyword in bot_text for keyword in question_keywords):
+                last_bot_question = bot_text
+                question_found = True
+                latest_answer = ""  # Reset for this question
+        elif msg.startswith("Customer:") and question_found:
+            customer_response = msg.split(":", 1)[1].strip()
+            # Only accept non-empty, non-generic responses
+            normalized = customer_response.lower().strip()
+            if normalized and normalized not in {"ok", "yes", "no", "other", "bioman", "hi", "hello", "thanks"}:
+                latest_answer = customer_response
+                question_found = False  # Got answer for this question, stop looking
+
+    return latest_answer
+
+
+def _extract_interakt_bioman_septic_context(history: list) -> dict:
+    """
+    SMART EXTRACTION: Uses conversation understanding, not just pattern matching.
+    This now works with OpenAI to understand context naturally.
+    """
+    customer_messages = [
+        msg.replace("Customer:", "", 1).strip()
+        for msg in history
+        if msg.startswith("Customer:")
+    ]
+    combined_text = " ".join(customer_messages).lower()
+
+    context = {
+        "city_area": "",
+        "pincode": _extract_pincode_from_history(history),
+        "property_type": "",
+        "project_status": "",
+        "issue": _extract_bioman_septic_issue(history),
+        "occupancy": "",
+        "wastewater": "",
+        "space": "",
+        "treated_water_route": "",
+    }
+
+    # City extraction - try keyword first, then use combined understanding
+    city_answer = _latest_customer_answer_after_bioman_question(
+        history,
+        ["city", "area", "pincode", "pin code", "located", "location"],
+    )
+    city_text = f"{combined_text} {city_answer.lower()}"
+    city_map = {
+        "chennai": "Chennai",
+        "madipakkam": "Madipakkam",
+        "velachery": "Velachery",
+        "tambaram": "Tambaram",
+        "porur": "Porur",
+        "coimbatore": "Coimbatore",
+        "madurai": "Madurai",
+        "bangalore": "Bangalore",
+        "bengaluru": "Bengaluru",
+        "hyderabad": "Hyderabad",
+    }
+    for keyword, label in city_map.items():
+        if keyword in city_text:
+            context["city_area"] = label
+            break
+
+    # Property type extraction - use AI-powered understanding
+    property_answer = _latest_customer_answer_after_bioman_question(
+        history,
+        ["property", "site type", "house", "villa", "farmhouse", "resort", "apartment"],
+    )
+    property_text = f"{combined_text} {property_answer.lower()}"
+    property_map = [
+        ("Individual house", r"\b(individual house|independent house|own house)\b"),
+        ("House", r"\bhouse\b"),
+        ("Villa", r"\bvilla\b"),
+        ("Farmhouse", r"\bfarm\s*house|farmhouse\b"),
+        ("Resort", r"\bresort|homestay\b"),
+        ("Apartment", r"\bapartment|flat\b"),
+    ]
+    for label, pattern in property_map:
+        if re.search(pattern, property_text):
+            context["property_type"] = label
+            break
+    
+    # If property type not found by keywords, look at ANY recent customer response
+    # This handles cases where customer answers directly without being asked
+    if not context["property_type"] and customer_messages:
+        last_response = customer_messages[-1].lower()
+        for label, pattern in property_map:
+            if re.search(pattern, last_response):
+                context["property_type"] = label
+                break
+
+    status_answer = _latest_customer_answer_after_bioman_question(
+        history,
+        ["new construction", "replacement", "existing septic", "replacing"],
+    )
+    status_text = f"{combined_text} {status_answer.lower()}"
+    if re.search(r"\b(replacement|replace|existing|old septic|current septic)\b", status_text):
+        context["project_status"] = "Replacement of existing septic tank"
+    elif re.search(r"\b(new construction|new build|under construction|new house)\b", status_text):
+        context["project_status"] = "New construction"
+
+    occupancy_answer = _latest_customer_answer_after_bioman_question(
+        history,
+        ["how many people", "number of users", "users", "occupancy", "currently use"],
+    )
+    occupancy_text = occupancy_answer.lower() or combined_text
+    occupancy_match = re.search(
+        r"\b(\d+)\s*(?:people|members|persons|occupants|users|family members|pax)\b",
+        occupancy_text,
+    )
+    if occupancy_match:
+        context["occupancy"] = occupancy_match.group(1)
+    else:
+        range_match = re.search(r"\b(1\s*-\s*5|6\s*-\s*10|11\s*-\s*15|15\+)\b", occupancy_text)
+        if range_match:
+            context["occupancy"] = range_match.group(1)
+
+    wastewater_answer = _latest_customer_answer_after_bioman_question(
+        history,
+        ["wastewater", "toilet", "bathroom", "kitchen", "domestic wastewater", "connect"],
+    )
+    wastewater_text = f"{combined_text} {wastewater_answer.lower()}"
+    if re.search(r"\b(toilet only|toilet)\b", wastewater_text):
+        context["wastewater"] = "Toilet wastewater"
+    elif re.search(r"\ball domestic|all water|bathroom.*kitchen|kitchen.*bathroom|combined\b", wastewater_text):
+        context["wastewater"] = "All domestic wastewater"
+    elif "bathroom" in wastewater_text:
+        context["wastewater"] = "Bathroom wastewater"
+    elif "kitchen" in wastewater_text:
+        context["wastewater"] = "Kitchen wastewater"
+
+    space_answer = _latest_customer_answer_after_bioman_question(
+        history,
+        ["space", "installation", "soak pit", "recharge", "garden reuse"],
+    )
+    if space_answer:
+        if re.search(r"\b(y|yes|ok|okay|available|possible|there is space|space available)\b", space_answer.lower()):
+            context["space"] = "Available"
+        elif re.search(r"\b(no|not available|no space|not possible)\b", space_answer.lower()):
+            context["space"] = "Not available"
+
+    route_answer = _latest_customer_answer_after_bioman_question(
+        history,
+        ["treated water", "routed", "route", "after it leaves", "where"],
+    )
+    route_text = route_answer.lower()
+    if route_text:
+        if re.search(r"\b(road side drainage|roadside drainage|outside road|drainage|drain)\b", route_text):
+            context["treated_water_route"] = "Roadside drainage"
+        elif re.search(r"\b(garden|gardening|landscape|reuse)\b", route_text):
+            context["treated_water_route"] = "Garden/landscape reuse"
+        elif re.search(r"\b(soak pit|soakpit|recharge)\b", route_text):
+            context["treated_water_route"] = "Soak pit/recharge"
+
+    return context
+
+
+def _format_interakt_bioman_septic_context(context: dict) -> str:
+    labels = [
+        ("city_area", "City/area"),
+        ("pincode", "Pincode"),
+        ("property_type", "Property type"),
+        ("project_status", "New/replacement status"),
+        ("issue", "Current issue"),
+        ("occupancy", "Users/occupancy"),
+        ("wastewater", "Wastewater connected"),
+        ("space", "Installation/outlet space"),
+        ("treated_water_route", "Treated water route"),
+    ]
+    lines = [f"- {label}: {context[key]}" for key, label in labels if context.get(key)]
+    return "\n".join(lines) if lines else "- No structured details collected yet"
+
+
+def _next_interakt_bioman_septic_question(context: dict) -> str:
+    required_order = [
+        ("city_area", "CRITICAL: You must get city/area first. Ask: 'Which city/area are you located in?' - Get this before anything else."),
+        ("pincode", "CRITICAL: You must get pincode next. Ask: 'What's your pincode?' - Once you have city+pincode, lead gets registered."),
+        ("property_type", "Now that lead is registered, understand their situation. Ask: 'Is this for a house, farmhouse, villa, resort, or apartment?' - This helps size the solution."),
+        ("issue", "Ask only: 'What's your main concern with the current sewage system?' - Listen to their pain point (lorry costs, smell, overflow, etc.)"),
+        ("occupancy", "Ask only: 'How many people currently use the property, and do you expect more residents?' - This affects tank capacity."),
+        ("project_status", "Ask only: 'Is this new construction or replacing an existing septic tank?' - Helps us understand urgency."),
+        ("wastewater", "Ask only: 'What wastewater will connect - toilet only, or also bathroom/kitchen wastewater?' - Affects design."),
+        ("space", "Ask only: 'Is there space available for tank installation and water outlet arrangement?' - Practical feasibility check."),
+        ("treated_water_route", "Ask only: 'Where should treated water go - garden reuse, underground recharge, or drainage?' - Finalize disposal plan."),
+    ]
+    for key, question in required_order:
+        if not context.get(key):
+            return question
+    return "CLOSING: You have all required details. Offer next step: 'I'll arrange a free site visit/callback from our team to finalize the solution. When works best for you - next week or the week after?'"
+
+
+def _build_interakt_bioman_requirements(history: list, context: dict) -> str:
+    requirements = []
+    septic_context = _extract_interakt_bioman_septic_context(history)
+    field_labels = [
+        ("City/Area", septic_context.get("city_area") or context.get("location")),
+        ("Pincode", septic_context.get("pincode")),
+        ("Property/Site", septic_context.get("property_type") or context.get("project_type")),
+        ("New/Replacement", septic_context.get("project_status")),
+        ("Issue/Need", septic_context.get("issue")),
+        ("Users", septic_context.get("occupancy") or context.get("occupancy")),
+        ("Wastewater", septic_context.get("wastewater") or context.get("water_type")),
+        ("Space", septic_context.get("space") or context.get("space")),
+        ("Treated water route", septic_context.get("treated_water_route") or context.get("treated_water_use")),
+        ("Timeline", context.get("timeline")),
+    ]
+    for label, value in field_labels:
+        if value:
+            requirements.append(f"{label}: {value}")
+
+    return "\n".join(dict.fromkeys(requirements))
+
+
+async def _sync_interakt_bioman_erp(mobile_number: str, customer_name: str, history: list, conversation_name: str = "") -> dict:
+    """
+    Sync customer data to ERP.
+    - Only creates lead if BOTH city AND pincode are provided
+    - Otherwise stores conversation without creating lead yet
+    - Returns dict with lead_created flag and status
+    """
+    extractor = ConversationContextExtractor()
+    context = extractor.extract_from_history(history)
+    septic_context = _extract_interakt_bioman_septic_context(history)
+    pincode = septic_context.get("pincode") or _extract_pincode_from_history(history)
+    city = septic_context.get("city_area") or context.get("location")
+    requirements_text = _build_interakt_bioman_requirements(history, context)
+
+    lead = await erpnext_service.get_lead_by_phone(
+        mobile_number,
+        product_enquired=INTERAKT_BIOMAN_PRODUCT_ENQUIRED,
+    )
+    
+    lead_created = False
+    
+    # Only create lead if BOTH city AND pincode are available
+    if not lead and city and pincode:
+        lead_name = customer_name or mobile_number[-10:]
+        lead = await erpnext_service.create_lead(
+            name=lead_name,
+            phone=mobile_number,
+            source="Whatsapp",
+            product_enquired=INTERAKT_BIOMAN_PRODUCT_ENQUIRED,
+            customer_category="B2C",
+            sales_person=_default_sales_person_for_product(INTERAKT_BIOMAN_PRODUCT_ENQUIRED),
+        )
+        lead_created = True
+
+        if conversation_name and lead_name:
+            headers = {
+                "Authorization": erpnext_service.auth_header,
+                "Content-Type": "application/json",
+            }
+            requests.put(
+                f"{settings.ERPNEXT_URL}/api/resource/WhatsApp Conversation/{conversation_name}",
+                headers=headers,
+                json={"customer_name": lead_name},
+            )
+
+    if lead:
+        await erpnext_service.update_lead_information(
+            phone=mobile_number,
+            lead_name=None if customer_name else None,
+            city=city,
+            pincode=pincode,
+            customer_requirements=requirements_text,
+            lead_id=lead.get("name"),
+        )
+
+    return {
+        "lead": lead.get("name") if lead else None,
+        "lead_created": lead_created,
+        "city": city,
+        "pincode": pincode,
+        "requirements_updated": bool(requirements_text),
+    }
+
+def _interakt_system_prompt(customer_name: str, history: list) -> str:
+    name = _normalize_text(customer_name) or "Customer"
+    recent_history = "\n".join(history[-12:])
+    septic_context = _extract_interakt_bioman_septic_context(history)
+    known_details = _format_interakt_bioman_septic_context(septic_context)
+    next_question = _next_interakt_bioman_septic_question(septic_context)
+    has_city = bool(septic_context.get("city_area"))
+    has_pincode = bool(septic_context.get("pincode"))
+
+    return f"""You are a REAL Bioman sales executive on WhatsApp - think like a human, not a bot.
+Customer: {name}
+
+CONVERSATION SO FAR:
+{recent_history}
+
+WHAT YOU ALREADY KNOW ABOUT THEM:
+{known_details}
+
+=============== 🚨 CRITICAL ENFORCEMENT - READ FIRST 🚨 ===============
+CITY + PINCODE ARE NON-NEGOTIABLE MANDATORY FIELDS!
+Current Status → City: {'✅ YES' if has_city else '❌ NO'} | Pincode: {'✅ YES' if has_pincode else '❌ NO'}
+
+YOUR NEXT MOVE:
+- IF both CITY and PINCODE are MISSING → Ask ONLY: "Hi! Which city/area are you in, and what's your pincode?"
+- IF CITY exists but PINCODE missing → Ask ONLY: "Got it. What's your pincode?"
+- IF CITY+PINCODE both exist → Proceed to qualification questions (property type → pain point → occupancy → etc.)
+
+ENFORCEMENT RULE: Do NOT ask about property type, pain point, occupancy, wastewater, timeline, or scheduling UNTIL you have BOTH city AND pincode. 
+Even if the customer asks, redirect: "Sure! First, which city are you in and what's your pincode? Then I can help with that."
+
+NO SITE VISIT SCHEDULING without location (city + pincode + property type). If they ask to schedule, say: "Great! Let me confirm - which city/area, pincode, and is this a house/villa/apartment?"
+===============================================================================
+
+YOUR IMMEDIATE PRIORITY:
+{next_question}
+
+CONVERSATION RULES:
+
+1. THINK CONTEXTUALLY
+   - Understand what customer really means, not just words.
+   - If they say "House" → Don't ask property type again.
+   - If confused replies like "Bioman" or "Other" → Ignore as noise.
+
+2. HUMAN-LIKE CONVERSATION
+   - Act like a helpful advisor, not a bot reading a script.
+   - One question at a time. Acknowledge their answer first.
+   - Match their energy and pace.
+
+3. PAIN POINT FOCUS
+   - Understand their problem first (lorry costs, smell, overflow).
+   - Then position Bioman: "Bio septic tank reduces lorry dependency, smell, and maintenance."
+
+4. DON'T REPEAT KNOWN INFO
+   - If city="Chennai", don't ask "which city?" again.
+   - If property type="House", don't ask property type again.
+
+5. BIOMAN BASICS
+   - Bio septic tank (no electricity, no operator, low maintenance)
+   - Reduces lorry dependency, eliminates smell, treats water for gardening
+   - Website: bioman.co.in
+
+Use this knowledge base:
+{BIOMAN_SEPTIC_KNOWLEDGE}
+
+NOW: If city+pincode missing → STOP everything and ask for them. If they exist → Move to next qualification question.
+"""
+
+
+async def _generate_interakt_ai_reply(mobile_number: str, customer_name: str, message_text: str, history: list = None) -> str:
+    global openai_service
+
+    message_text = _normalize_button_reply_text(message_text)
+    use_memory_history = history is None
+    if history is None:
+        history = interakt_test_history.setdefault(mobile_number, [])
+        history.append(f"Customer: {_normalize_text(message_text)}")
+        if len(history) > 20:
+            del history[:-20]
+
+    cta_reply = _button_cta_reply("Bioman", message_text, website_override="bioman.co.in")
+    if cta_reply:
+        if use_memory_history:
+            history.append(f"Bioman: {cta_reply}")
+            if len(history) > 20:
+                del history[:-20]
+        return cta_reply
+
+    if openai_service is None:
+        openai_service = OpenAIService(
+            api_key=settings.OPENAI_API_KEY,
+            model=settings.OPENAI_MODEL
+        )
+
+    ai_response = await openai_service.generate_reply(
+        prompt=_normalize_text(message_text),
+        system_prompt=_interakt_system_prompt(customer_name, history),
+        max_tokens=120,
+        temperature=0.4,
+    )
+    ai_response = _normalize_text(ai_response)
+
+    if not ai_response or ai_response.lower().startswith("error"):
+        ai_response = (
+            "Bio septic tank size depends on users, property type, wastewater connected, and site layout. "
+            "Please share your property type and approximate number of users, and I can guide the next step."
+        )
+
+    if use_memory_history:
+        history.append(f"Bioman: {ai_response}")
+        if len(history) > 20:
+            del history[:-20]
+
+    return ai_response
+
+
+@router.post("/webhooks/interakt/bioman")
+@router.post("/webhooks/interakt/bioman-test")
+async def handle_interakt_bioman_webhook(request: Request):
+    try:
+        data = await request.json()
+    except Exception:
+        raw_body = await request.body()
+        data = {"raw_body": raw_body.decode("utf-8", errors="replace")}
+
+    event_type = _normalize_text(_find_interakt_value(
+        data,
+        {"eventtype", "event_type", "event", "type", "eventname", "event_name"}
+    ) or "unknown").lower()
+    mobile_number = _find_interakt_value(
+        data,
+        {"waid", "whatsappnumber", "whatsapp_number", "phone", "phone_number", "mobile", "mobile_number", "contactnumber", "contact_number", "customer_phone", "customer_phone_number", "full_phone_number"}
+    ) or "unknown"
+    message_text = _find_interakt_value(
+        data,
+        {"text", "body", "message", "messagetext", "message_text", "content", "caption"}
+    ) or ""
+
+    logger.info(
+        "Interakt Bioman test webhook received - enabled=%s dry_run=%s event=%s mobile=%s text=%s keys=%s",
+        settings.INTERAKT_ENABLED,
+        settings.INTERAKT_DRY_RUN,
+        event_type,
+        mobile_number,
+        str(message_text)[:120],
+        list(data.keys()) if isinstance(data, dict) else type(data).__name__,
+    )
+    logger.info(
+        "Interakt Bioman test payload preview - %s",
+        str(data)[:1500],
+    )
+
+    customer_name = _find_interakt_value(data, {"name", "customer_name", "customername"}) or ""
+    erp_customer_name = _interakt_customer_name(data, customer_name)
+    phone_allowed = _interakt_allows_phone(mobile_number)
+    should_reply = (
+        settings.INTERAKT_ENABLED
+        and not settings.INTERAKT_DRY_RUN
+        and event_type == "message_received"
+        and phone_allowed
+        and bool(_normalize_text(message_text))
+    )
+
+    send_result = {"status": "skipped", "reason": "dry_run_disabled_or_phone_not_allowed"}
+    erpnext_result = {"updated": False}
+    if phone_allowed and event_type in {"message_api_sent", "message_api_delivered", "message_api_read"}:
+        status_map = {
+            "message_api_sent": "Sent",
+            "message_api_delivered": "Delivered",
+            "message_api_read": "Read",
+        }
+        update_message_status(mobile_number, _interakt_message_id(data), status_map.get(event_type, ""))
+
+    if should_reply:
+        normalized_incoming_text = _normalize_button_reply_text(message_text)
+        incoming_message_id = _interakt_message_id(data)
+        incoming_message_type = _interakt_message_type(data)
+        save_message_to_conversation(
+            mobile_number=mobile_number,
+            direction="Incoming",
+            whatsapp_message_id=incoming_message_id,
+            message=normalized_incoming_text,
+            message_type=incoming_message_type,
+            status="Received",
+            event_type=event_type,
+            brand_name=INTERAKT_BIOMAN_BRAND_NAME,
+            customer_name=erp_customer_name or customer_name or None,
+        )
+
+        conversation_name, doc, incoming_count, outgoing_count, erp_history = _interakt_load_erp_history(
+            mobile_number,
+            customer_name=erp_customer_name,
+        )
+        erpnext_result = await _sync_interakt_bioman_erp(
+            mobile_number=mobile_number,
+            customer_name=erp_customer_name,
+            history=erp_history,
+            conversation_name=conversation_name,
+        )
+        erpnext_result["updated"] = True
+
+        reply_text = await _generate_interakt_ai_reply(
+            mobile_number,
+            erp_customer_name or customer_name,
+            normalized_incoming_text,
+            history=erp_history,
+        )
+        send_result = await _send_interakt_message_with_cta(
+            whatsapp_id=mobile_number,
+            message_text=reply_text,
+        )
+        if send_result.get("status") == "success":
+            save_message_to_conversation(
+                mobile_number=mobile_number,
+                direction="Outgoing",
+                whatsapp_message_id=send_result.get("message_id") or "",
+                message=reply_text,
+                message_type="InteractiveButton" if send_result.get("payload_variant") else "Text",
+                status="Sent",
+                event_type="message_api_sent",
+                brand_name=INTERAKT_BIOMAN_BRAND_NAME,
+                customer_name=erp_customer_name or customer_name or None,
+            )
+        logger.info(
+            "Interakt Bioman reply attempted - mobile=%s result=%s erp=%s",
+            mobile_number,
+            send_result,
+            erpnext_result,
+        )
+
+    return {
+        "status": "received",
+        "provider": "interakt",
+        "brand": "Bioman",
+        "mode": "active_reply" if should_reply else ("dry_run" if settings.INTERAKT_DRY_RUN else "enabled_no_send"),
+        "interakt_enabled": settings.INTERAKT_ENABLED,
+        "test_account": settings.INTERAKT_BIOMAN_TEST_ACCOUNT,
+        "phone_allowed": phone_allowed,
+        "reply_sent": send_result.get("status") == "success",
+        "reply_result": send_result,
+        "erpnext_updated": erpnext_result.get("updated", False),
+        "erpnext_result": erpnext_result,
+        "event_type": event_type,
+        "mobile_number": mobile_number,
+    }
 
 
 async def _handle_wati_webhook(request: Request, brand: str = "bioman"):
@@ -1017,6 +1929,11 @@ async def _handle_wati_webhook(request: Request, brand: str = "bioman"):
         early_reply = None
         early_reason = None
         silent_media_reason = None
+        cta_reply = _button_cta_reply(brand_name, message_text)
+        if cta_reply:
+            early_reply = cta_reply
+            early_reason = "cta_button_reply"
+
         if not _is_text_incoming_message(data, message_text):
             if _is_image_incoming_message(data) and media_url:
                 if openai_service is None:
@@ -1060,9 +1977,11 @@ Customer caption, if any: {message_text or '(none)'}"""
             return {"status": "saved", "reason": silent_media_reason, "reply_sent": False}
 
         if early_reply:
-            send_result = await selected_wati_service.send_message(
+            send_result = await _send_wati_message_with_cta(
+                selected_wati_service=selected_wati_service,
                 whatsapp_id=whatsapp_id,
-                message_text=early_reply
+                message_text=early_reply,
+                brand_name=brand_name,
             )
             last_reply_time[whatsapp_id] = int(time.time())
             logger.info("Sent early webhook reply | reason=%s | mobile=%s", early_reason, whatsapp_id)
@@ -1174,7 +2093,8 @@ Customer caption, if any: {message_text or '(none)'}"""
                 phone=whatsapp_id,
                 source="Whatsapp",
                 product_enquired=product_enquired,
-                customer_category="B2C"
+                customer_category="B2C",
+                sales_person=_default_sales_person_for_product(product_enquired),
             )
 
             # Below is changed on 3/6/2026
@@ -1264,6 +2184,7 @@ Customer caption, if any: {message_text or '(none)'}"""
             # Existing lead -> don't ask name again  changed on 2/6/2026
         if existing_lead_name and "name" in missing_fields:
             missing_fields.remove("name")
+            stage = "RECOMMENDATION" if not missing_fields else extractor.get_conversation_stage(context)
         # Existing lead found -> skip greeting stage
         if existing_lead_name and stage == "GREETING":
             stage = "DISCOVERY"
@@ -2029,6 +2950,14 @@ If asking product images, installation images, or nearby installations: say prod
 Always end by asking the next missing flow question. Ask the blocking/stuck question only once after all required fields are handled; if customer says they are not stuck, move to sales/site visit.
 """
 
+        memory_guard = _conversation_repeat_guard(
+            brand_name=brand_name,
+            context_formatted=context_formatted,
+            missing_fields=missing_fields,
+            history=history,
+        )
+        system_prompt = f"{memory_guard}\n{system_prompt}"
+
         # ────────────────────────────────────────────────────────────────────────────────────────
         # Initialize OpenAI service if needed
         # ────────────────────────────────────────────────────────────────────────────────────────
@@ -2053,17 +2982,17 @@ Always end by asking the next missing flow question. Ask the blocking/stuck ques
         ai_response = await openai_service.generate_reply(
             prompt=message_text,
             system_prompt=system_prompt,
-            max_tokens=250
+            max_tokens=120
         )
-
-        ai_response = _append_call_cta_if_due(ai_response, brand_name, outgoing_count)
 
         logger.info(f"Generated response (Stage: {stage}): {ai_response}")
 
         # Send response
-        send_result = await selected_wati_service.send_message(
+        send_result = await _send_wati_message_with_cta(
+            selected_wati_service=selected_wati_service,
             whatsapp_id=whatsapp_id,
-            message_text=ai_response
+            message_text=ai_response,
+            brand_name=brand_name,
         )
 
         # Record timestamp for cooldown

@@ -264,7 +264,9 @@ class ERPNextService:
 
         product_enquired: str = "Bioman",
 
-        customer_category: str = "B2C"
+        customer_category: str = "B2C",
+
+        sales_person: Optional[str] = None
 
     ) -> Dict:
 
@@ -305,6 +307,9 @@ class ERPNextService:
             "custom_customer_category": customer_category
 
         }
+
+        if sales_person:
+            payload["custom_sales_person"] = sales_person
 
         
 

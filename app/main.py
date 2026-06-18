@@ -127,6 +127,7 @@ async def root():
             "health": "/health",
 
             "webhooks": "/api/v1/webhooks/wati",
+            "interakt_bioman_webhooks": "/api/v1/webhooks/interakt/bioman",
 
             "rocotile_webhooks": "/api/v1/webhooks/wati/rocotile",
 
